@@ -1,3 +1,4 @@
+import logging
 import datetime
 import builtins
 import asyncio
@@ -11,10 +12,20 @@ from typing import Any, Callable, Dict, Iterator, Optional, Tuple, cast
 
 import numpy as np
 import torch
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, WebSocket, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+# Configure Logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger("VibeVoiceBackend")
 
 from vibevoice.modular.modeling_vibevoice_streaming_inference import (
     VibeVoiceStreamingForConditionalGenerationInference,
@@ -57,16 +68,16 @@ class StreamingTTSService:
         self._voice_cache: Dict[str, Tuple[object, Path, str]] = {}
 
         if device == "mpx":
-            print("Note: device 'mpx' detected, treating it as 'mps'.")
+            logger.info("Note: device 'mpx' detected, treating it as 'mps'.")
             device = "mps"        
         if device == "mps" and not torch.backends.mps.is_available():
-            print("Warning: MPS not available. Falling back to CPU.")
+            logger.warning("Warning: MPS not available. Falling back to CPU.")
             device = "cpu"
         self.device = device
         self._torch_device = torch.device(device)
 
     def load(self) -> None:
-        print(f"[startup] Loading processor from {self.model_path}")
+        logger.info(f"[startup] Loading processor from {self.model_path}")
         self.processor = VibeVoiceStreamingProcessor.from_pretrained(self.model_path)
 
         
@@ -83,7 +94,7 @@ class StreamingTTSService:
             load_dtype = torch.float32
             device_map = 'cpu'
             attn_impl_primary = "sdpa"
-        print(f"Using device: {device_map}, torch_dtype: {load_dtype}, attn_implementation: {attn_impl_primary}")
+        logger.info(f"Using device: {device_map}, torch_dtype: {load_dtype}, attn_implementation: {attn_impl_primary}")
         # Load model
         try:
             self.model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
@@ -97,7 +108,7 @@ class StreamingTTSService:
                 self.model.to("mps")
         except Exception as e:
             if attn_impl_primary == 'flash_attention_2':
-                print("Error loading the model. Trying to use SDPA. However, note that only flash_attention_2 has been fully tested, and using SDPA may result in lower audio quality.")
+                logger.warning("Error loading the model. Trying to use SDPA. However, note that only flash_attention_2 has been fully tested, and using SDPA may result in lower audio quality.")
                 
                 self.model = VibeVoiceStreamingForConditionalGenerationInference.from_pretrained(
                     self.model_path,
@@ -105,7 +116,7 @@ class StreamingTTSService:
                     device_map=self.device,
                     attn_implementation='sdpa',
                 )
-                print("Load model with SDPA successfully ")
+                logger.info("Load model with SDPA successfully ")
             else:
                 raise e
 
@@ -135,7 +146,7 @@ class StreamingTTSService:
         if not presets:
             raise RuntimeError(f"No voice preset (.pt) files found in {voices_dir}")
 
-        print(f"[startup] Found {len(presets)} voice presets")
+        logger.info(f"[startup] Found {len(presets)} voice presets")
         return dict(sorted(presets.items()))
 
     def _determine_voice_key(self, name: Optional[str]) -> str:
@@ -147,7 +158,7 @@ class StreamingTTSService:
             return default_key
 
         first_key = next(iter(self.voice_presets))
-        print(f"[startup] Using fallback voice preset: {first_key}")
+        logger.info(f"[startup] Using fallback voice preset: {first_key}")
         return first_key
 
     def _ensure_voice_cached(self, key: str) -> Tuple[object, Path, str]:
@@ -156,8 +167,8 @@ class StreamingTTSService:
 
         if key not in self._voice_cache:
             preset_path = self.voice_presets[key]
-            print(f"[startup] Loading voice preset {key} from {preset_path}")
-            print(f"[startup] Loading prefilled prompt from {preset_path}")
+            logger.info(f"[startup] Loading voice preset {key} from {preset_path}")
+            # logger.info(f"[startup] Loading prefilled prompt from {preset_path}")
             prefilled_outputs = torch.load(
                 preset_path,
                 map_location=self._torch_device,
@@ -228,6 +239,7 @@ class StreamingTTSService:
             )
         except Exception as exc:  # pragma: no cover - diagnostic logging
             errors.append(exc)
+            logger.error(f"Generation error: {exc}")
             traceback.print_exc()
             audio_streamer.end()
 
@@ -254,7 +266,7 @@ class StreamingTTSService:
                 try:
                     log_callback(event, **payload)
                 except Exception as exc:
-                    print(f"[log_callback] Error while emitting {event}: {exc}")
+                    logger.error(f"[log_callback] Error while emitting {event}: {exc}")
 
         steps_to_use = self.inference_steps
         if inference_steps is not None:
@@ -353,7 +365,7 @@ async def _startup() -> None:
     app.state.model_path = model_path
     app.state.device = device
     app.state.websocket_lock = asyncio.Lock()
-    print("[startup] Model ready.")
+    logger.info("[startup] Model ready.")
 
 
 def streaming_tts(text: str, **kwargs) -> Iterator[np.ndarray]:
@@ -364,7 +376,7 @@ def streaming_tts(text: str, **kwargs) -> Iterator[np.ndarray]:
 async def websocket_stream(ws: WebSocket) -> None:
     await ws.accept()
     text = ws.query_params.get("text", "")
-    print(f"Client connected, text={text!r}")
+    logger.info(f"Client connected, text={text!r}")
     cfg_param = ws.query_params.get("cfg")
     steps_param = ws.query_params.get("steps")
     voice_param = ws.query_params.get("voice")
@@ -389,10 +401,10 @@ async def websocket_stream(ws: WebSocket) -> None:
         busy_message = {
             "type": "log",
             "event": "backend_busy",
-            "data": {"message": "Please wait for the other requests to complete."},
+            "data": {"message": "Server is busy processing another request. Please retry in a moment."},
             "timestamp": get_timestamp(),
         }
-        print("Please wait for the other requests to complete.")
+        logger.info("Rejected connection: Server busy")
         try:
             await ws.send_text(json.dumps(busy_message))
         except Exception:
@@ -453,7 +465,14 @@ async def websocket_stream(ws: WebSocket) -> None:
         try:
             while ws.client_state == WebSocketState.CONNECTED:
                 await flush_logs()
-                chunk = await asyncio.to_thread(next, iterator, sentinel)
+                try:
+                    chunk = await asyncio.to_thread(next, iterator, sentinel)
+                except Exception as e:
+                    logger.error(f"Error generating chunk: {e}")
+                    traceback.print_exc()
+                    enqueue_log("generation_error", message=str(e))
+                    break
+                
                 if chunk is sentinel:
                     break
                 chunk = cast(np.ndarray, chunk)
@@ -464,9 +483,12 @@ async def websocket_stream(ws: WebSocket) -> None:
                     enqueue_log("backend_first_chunk_sent")
                 await flush_logs()
         except WebSocketDisconnect:
-            print("Client disconnected (WebSocketDisconnect)")
+            logger.info("Client disconnected (WebSocketDisconnect)")
             enqueue_log("client_disconnected")
             stop_signal.set()
+        except Exception as e:
+            logger.error(f"Unexpected error in websocket loop: {e}")
+            traceback.print_exc()
         finally:
             stop_signal.set()
             enqueue_log("backend_stream_complete")
@@ -485,7 +507,7 @@ async def websocket_stream(ws: WebSocket) -> None:
                     break
             if ws.client_state == WebSocketState.CONNECTED:
                 await ws.close()
-            print("WS handler exit")
+            logger.info("WS handler exit")
     finally:
         if acquired:
             lock.release()

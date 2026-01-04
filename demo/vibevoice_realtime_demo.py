@@ -11,6 +11,11 @@ def main():
     os.environ["MODEL_PATH"] = args.model_path
     os.environ["MODEL_DEVICE"] = args.device
 
+    print(f"Starting VibeVoice Demo...")
+    print(f"Model Path: {args.model_path}")
+    print(f"Device: {args.device}")
+    print(f"Port: {args.port}")
+
     uvicorn.run("web.app:app", host="0.0.0.0", port=args.port, reload=args.reload)
 
 if __name__ == "__main__":

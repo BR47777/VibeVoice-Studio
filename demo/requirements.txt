@@ -1,0 +1,12 @@
+
+torch>=2.0.0
+fastapi>=0.100.0
+uvicorn[standard]>=0.20.0
+websockets>=11.0
+numpy>=1.24.0
+transformers
+diffusers
+accelerate
+huggingface_hub
+scipy
+librosa
